@@ -1,0 +1,119 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build (e.g. v0.1.0)
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      # The safety tests drive real git repos; make sure git can commit.
+      - run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.invalid
+          go test -race ./...
+      - name: shellcheck install.sh
+        run: shellcheck install.sh
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      # Pure Go, CGO off: every binary is static and cross-compiles from here.
+      - name: Build
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os="${target%/*}"; arch="${target#*/}"
+            out="build/$os-$arch"
+            mkdir -p "$out"
+            GOOS="$os" GOARCH="$arch" go build -trimpath \
+              -ldflags "-s -w -X main.version=${TAG#v}" \
+              -o "$out/clutter-away" .
+            cp README.md "$out/"
+            tar -C "$out" -czf "dist/clutter-away-$os-$arch.tar.gz" clutter-away README.md
+          done
+
+      - name: Check it is actually static
+        run: |
+          file build/linux-amd64/clutter-away
+          docker run --rm -v "$PWD/build/linux-amd64/clutter-away:/c:ro" alpine:3 /c --version
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      # install.sh ships with the release too, so
+      # .../releases/latest/download/install.sh always matches the binaries.
+      - run: cp install.sh dist/
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+            dist/install.sh
+
+  # Install the release we just published, the way users will.
+  verify:
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: curl | sh
+        env:
+          CLUTTER_AWAY_VERSION: ${{ env.TAG }}
+          CLUTTER_AWAY_BIN_DIR: ${{ runner.temp }}/bin
+        run: |
+          curl -fsSL "https://github.com/${{ github.repository }}/releases/download/$TAG/install.sh" | sh
+          "$CLUTTER_AWAY_BIN_DIR/clutter-away" --version
